@@ -1,0 +1,125 @@
+name: E2E
+
+# 端到端测试：无头浏览器跑线上站点。
+#
+# 触发方式：
+#   - 手动触发（workflow_dispatch）——平时想跑就跑，不烧 Actions 分钟数
+#   - push 到 main 时自动跑
+#   - 也可以给 olysad-relay 仓库加一条 repository_dispatch，那边一部署这边就测
+#
+# 凭据放 Secrets：
+#   RELAY_USER / RELAY_PASS   线上账号密码（需要管理员权限，管理页测试要用）
+#
+# 失败时把报告和截图当 artifact 上传，直接在 Actions 页面下载看，
+# 不用再让用户去手机上开 Console。
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      base_url:
+        description: "被测站点地址"
+        required: false
+        default: "https://olysad-relay.site"
+      grep:
+        description: "只跑匹配的测试（标题或文件名片段，留空跑全部）"
+        required: false
+        default: ""
+
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      # 手动触发时可以用 input 覆盖，否则用默认线上地址
+      BASE_URL: ${{ inputs.base_url || 'https://olysad-relay.site' }}
+      RELAY_USER: ${{ secrets.RELAY_USER }}
+      RELAY_PASS: ${{ secrets.RELAY_PASS }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # pnpm 要在 setup-node 之前装好，setup-node 的 cache: pnpm 才能找到它
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "pnpm"
+
+      - name: 装依赖
+        run: pnpm install --frozen-lockfile
+
+      - name: 检查凭据是否配置
+        run: |
+          if [ -z "$RELAY_USER" ] || [ -z "$RELAY_PASS" ]; then
+            echo "::error::缺少 RELAY_USER / RELAY_PASS，无法跑需要登录的测试"
+            exit 1
+          fi
+          echo "凭据已配置（用户名长度 ${#RELAY_USER}）"
+
+      - name: 装 Playwright 浏览器
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: 跑测试
+        run: |
+          if [ -n "${{ inputs.grep }}" ]; then
+            pnpm exec playwright test --grep "${{ inputs.grep }}"
+          else
+            pnpm exec playwright test
+          fi
+
+      - name: 上传测试报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 14
+
+      # 失败时把关键信息摘到 Actions 摘要里，不用下载 artifact 也能先看个大概
+      - name: 写摘要
+        if: always()
+        run: |
+          {
+            echo "## E2E 结果"
+            echo ""
+            echo "- 站点：$BASE_URL"
+            echo "- 触发：${{ github.event_name }}"
+            echo ""
+            if [ -f test-results/results.json ]; then
+              node -e '
+                const r = require("./test-results/results.json");
+                const s = r.stats || {};
+                console.log(`| 通过 | 失败 | 跳过 | 耗时 |`);
+                console.log(`| --- | --- | --- | --- |`);
+                console.log(`| ${s.expected ?? 0} | ${s.unexpected ?? 0} | ${s.skipped ?? 0} | ${Math.round((s.duration||0)/1000)}s |`);
+                console.log("");
+                const failed = [];
+                const walk = (suite) => {
+                  for (const spec of suite.specs || []) {
+                    for (const t of spec.tests || []) {
+                      if (t.outcome === "unexpected") failed.push(spec.title);
+                    }
+                  }
+                  for (const child of suite.suites || []) walk(child);
+                };
+                for (const suite of r.suites || []) walk(suite);
+                if (failed.length) {
+                  console.log("### 失败的用例");
+                  failed.forEach(f => console.log(`- ${f}`));
+                }
+              ' || true
+            fi
+            echo ""
+            echo "完整报告和失败截图在下方 Artifacts 的 **playwright-report** 里。"
+          } >> $GITHUB_STEP_SUMMARY
