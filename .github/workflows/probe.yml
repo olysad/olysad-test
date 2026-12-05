@@ -1,0 +1,111 @@
+name: 探测（模型 / 上游）
+
+# 一次性取证用，不参与日常回归。
+#
+# 和 e2e.yml 分开的原因：
+#   1. e2e 是 push 自动跑的，这个会**真的花钱**、真的打上游，不能跟着每次 push 烧一遍；
+#   2. 这两个用例的断言是「记录事实」，失败本身可能就是结论，不适合当门禁。
+#
+# 触发：Actions → 探测（模型 / 上游）→ Run workflow
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_url:
+        description: "被测站点地址"
+        required: false
+        default: "https://olysad-relay.site"
+      spec:
+        description: "跑哪个探测"
+        required: true
+        default: "all"
+        type: choice
+        options:
+          - all
+          - chat-model # 只看刷新后模型选择还在不在（不产生上游费用）
+          - upstream # 重复打上游，记录成功率和错误正文（会产生费用）
+      probe_models:
+        description: "upstream 探测的模型名（逗号分隔）"
+        required: false
+        default: "deepseek-v4-flash,deepseek-v4-1-flash-260910"
+      probe_rounds:
+        description: "upstream 每个模型打几次"
+        required: false
+        default: "10"
+
+concurrency:
+  group: probe-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      BASE_URL: ${{ inputs.base_url || 'https://olysad-relay.site' }}
+      RELAY_USER: ${{ secrets.RELAY_USER }}
+      RELAY_PASS: ${{ secrets.RELAY_PASS }}
+      PROBE_MODELS: ${{ inputs.probe_models }}
+      PROBE_ROUNDS: ${{ inputs.probe_rounds }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "pnpm"
+
+      - name: 装依赖
+        run: pnpm install --frozen-lockfile
+
+      - name: 检查凭据
+        run: |
+          if [ -z "$RELAY_USER" ] || [ -z "$RELAY_PASS" ]; then
+            echo "::error::缺少 RELAY_USER / RELAY_PASS"
+            exit 1
+          fi
+          echo "凭据已配置；站点 $BASE_URL"
+
+      - name: 装 Playwright 浏览器
+        run: pnpm exec playwright install --with-deps chromium
+
+      # 只跑 desktop：这批探测和视口无关，跑两遍是双倍的上游费用
+      - name: 跑探测
+        run: |
+          case "${{ inputs.spec }}" in
+            chat-model) SPEC="tests/chat-model.spec.ts" ;;
+            upstream)   SPEC="tests/upstream-probe.spec.ts" ;;
+            *)          SPEC="tests/chat-model.spec.ts tests/upstream-probe.spec.ts" ;;
+          esac
+          echo "运行: $SPEC"
+          pnpm exec playwright test $SPEC --project=desktop --reporter=list
+
+      # 探测最重要的产出就是这些 [probe] 日志。Actions 日志容易翻丢，
+      # 单独抽成摘要贴在运行页面上。
+      - name: 写摘要
+        if: always()
+        run: |
+          {
+            echo "## 探测结果"
+            echo ""
+            echo "- 站点：\`$BASE_URL\`"
+            echo "- 范围：\`${{ inputs.spec }}\`"
+            echo "- 模型：\`$PROBE_MODELS\` × \`$PROBE_ROUNDS\` 次"
+            echo ""
+            echo '```'
+          } >> $GITHUB_STEP_SUMMARY
+
+      - name: 上传报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: probe-report
+          path: |
+            playwright-report/
+            test-results/
+          retention-days: 14
